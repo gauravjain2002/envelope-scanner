@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+  body { font-family: -apple-system, Roboto, Arial, sans-serif; text-align:center; padding:16px; background:#f5f5f5; margin:0; }
+  h2 { color:#333; margin-top:6px; margin-bottom:12px; }
+  #videoWrap { position:relative; width:100%; max-width:420px; margin:0 auto; border-radius:12px; overflow:hidden; background:#000; }
+  video { width:100%; display:block; }
+  #startBtn { background:#2563eb; color:white; border:none; padding:16px 30px; font-size:17px; border-radius:10px; cursor:pointer; }
+  #status { margin-top:14px; font-size:16px; min-height:24px; color:#444; font-weight:600; }
+  #card { margin:12px auto 0; padding:16px; border-radius:10px; background:white; box-shadow:0 1px 4px rgba(0,0,0,0.15); text-align:left; display:none; max-width:340px; }
+  .field { margin-bottom:12px; }
+  .field label { display:block; font-size:12px; color:#666; margin-bottom:4px; }
+  .field input { width:100%; box-sizing:border-box; padding:10px; font-size:16px; border:1px solid #ccc; border-radius:6px; }
+  .field input.invalid { border-color:#e11d48; background:#fff1f2; }
+  .hint { font-size:12px; color:#e11d48; margin-top:4px; }
+  .actions { display:flex; gap:10px; margin-top:14px; }
+  .actions button { flex:1; padding:12px; font-size:15px; border-radius:8px; border:none; }
+  #confirmBtn { background:#16a34a; color:white; }
+  #retakeBtn { background:#e5e7eb; color:#333; }
+  #counter { margin-top:20px; color:#666; font-size:14px; }
+</style>
+</head>
+<body>
+  <h2>Envelope Scanner - Live</h2>
+
+  <div id="videoWrap">
+    <video id="video" autoplay playsinline muted></video>
+  </div>
+  <div id="status">Tap Start, then point the camera at an envelope</div>
+  <div style="margin-top:14px"><button id="startBtn">Start Scanning</button></div>
+
+  <div id="card">
+    <div class="field">
+      <label>Receiver Name</label>
+      <input id="nameField" type="text">
+    </div>
+    <div class="field">
+      <label>Pincode (check carefully - must be exact)</label>
+      <input id="pincodeField" type="text" maxlength="6" inputmode="numeric">
+      <div id="pincodeHint" class="hint" style="display:none">Not a valid 6-digit pincode - check the envelope and correct it</div>
+    </div>
+    <div class="field">
+      <label>Article Number (leave blank if not printed)</label>
+      <input id="articleField" type="text">
+    </div>
+    <div class="actions">
+      <button id="retakeBtn">Discard</button>
+      <button id="confirmBtn">Confirm &amp; Save</button>
+    </div>
+  </div>
+
+  <div id="counter">Saved this session: 0</div>
+
+  <canvas id="sampleCanvas" width="80" height="60" style="display:none"></canvas>
+  <canvas id="captureCanvas" style="display:none"></canvas>
+
+<script>
+  // ---------- REQUIRED: paste your Apps Script Web App URL here ----------
+  // Deploy Code.gs as a Web App (see its setup comments), copy the URL it
+  // gives you (ends in /exec), and paste it below between the quotes.
+  const API_URL = "PASTE_YOUR_APPS_SCRIPT_WEB_APP_URL_HERE";
+  // -------------------------------------------------------------------------
+
+  // ---------- tunable settings ----------
+  const SAMPLE_INTERVAL_MS = 200;   // how often we check for motion
+  const STILL_SAMPLES_NEEDED = 4;   // consecutive still samples before auto-capture (~800ms)
+  const MOTION_THRESHOLD = 10;      // avg pixel diff considered "motion happening"
+  const STILL_THRESHOLD = 4;        // avg pixel diff considered "holding still"
+  const CAPTURE_MAX_WIDTH = 1400;   // downscale width for the actual analysis frame
+  // ---------------------------------------
+
+  let count = 0;
+  let stream = null;
+  let loopHandle = null;
+  let prevGray = null;
+  let stillCount = 0;
+  let armed = true;      // ready to fire on next stillness
+  let processing = false;
+
+  const video = document.getElementById('video');
+  const startBtn = document.getElementById('startBtn');
+  const statusEl = document.getElementById('status');
+  const card = document.getElementById('card');
+  const sampleCanvas = document.getElementById('sampleCanvas');
+  const captureCanvas = document.getElementById('captureCanvas');
+  const nameField = document.getElementById('nameField');
+  const pincodeField = document.getElementById('pincodeField');
+  const articleField = document.getElementById('articleField');
+  const pincodeHint = document.getElementById('pincodeHint');
+
+  startBtn.addEventListener('click', startCamera);
+
+  async function startCamera() {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false
+      });
+      video.srcObject = stream;
+      startBtn.style.display = 'none';
+      statusEl.textContent = 'Point camera at an envelope and hold steady';
+      loopHandle = setInterval(checkMotion, SAMPLE_INTERVAL_MS);
+    } catch (err) {
+      statusEl.textContent = 'Could not access camera: ' + err.message;
+    }
+  }
+
+  function checkMotion() {
+    if (processing || video.readyState < 2) return;
+
+    const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, sampleCanvas.width, sampleCanvas.height);
+    const frame = ctx.getImageData(0, 0, sampleCanvas.width, sampleCanvas.height).data;
+
+    const gray = new Float32Array(sampleCanvas.width * sampleCanvas.height);
+    for (let i = 0, j = 0; i < frame.length; i += 4, j++) {
+      gray[j] = frame[i] * 0.3 + frame[i + 1] * 0.59 + frame[i + 2] * 0.11;
+    }
+
+    if (prevGray) {
+      let sum = 0;
+      for (let i = 0; i < gray.length; i++) sum += Math.abs(gray[i] - prevGray[i]);
+      const motionScore = sum / gray.length;
+
+      if (motionScore > MOTION_THRESHOLD) {
+        stillCount = 0;
+        armed = true;
+        statusEl.textContent = 'Motion detected - waiting for it to settle...';
+      } else if (motionScore < STILL_THRESHOLD) {
+        stillCount++;
+        if (stillCount >= STILL_SAMPLES_NEEDED && armed) {
+          armed = false;
+          stillCount = 0;
+          triggerCapture();
+        } else if (armed) {
+          statusEl.textContent = 'Holding steady... (' + stillCount + '/' + STILL_SAMPLES_NEEDED + ')';
+        }
+      }
+    }
+
+    prevGray = gray;
+  }
+
+  function triggerCapture() {
+    processing = true;
+    statusEl.textContent = 'Reading envelope...';
+
+    const w = video.videoWidth, h = video.videoHeight;
+    const scale = Math.min(1, CAPTURE_MAX_WIDTH / w);
+    captureCanvas.width = w * scale;
+    captureCanvas.height = h * scale;
+    captureCanvas.getContext('2d').drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+    const base64 = captureCanvas.toDataURL('image/jpeg', 0.85).split(',')[1];
+
+    callApi({ action: 'extract', image: base64 }, onExtracted);
+  }
+
+  function onExtracted(res) {
+    processing = false;
+    if (!res.ok) {
+      statusEl.textContent = 'Error: ' + res.error + ' - will try again';
+      return;
+    }
+    const d = res.data;
+    nameField.value = d.receiver_name || '';
+    pincodeField.value = d.pincode || '';
+    articleField.value = d.article_number || '';
+    validatePincode();
+    statusEl.textContent = 'Check the fields below, then confirm';
+    card.style.display = 'block';
+  }
+
+  pincodeField.addEventListener('input', validatePincode);
+  function validatePincode() {
+    const ok = /^\d{6}$/.test(pincodeField.value.trim());
+    pincodeField.classList.toggle('invalid', !ok);
+    pincodeHint.style.display = ok ? 'none' : 'block';
+    return ok;
+  }
+
+  document.getElementById('retakeBtn').addEventListener('click', function () {
+    card.style.display = 'none';
+    statusEl.textContent = 'Discarded - place the envelope again to retry';
+    // armed stays false until motion is seen, so it won't re-trigger on the
+    // same still envelope; moving it (even slightly) re-arms detection.
+  });
+
+  document.getElementById('confirmBtn').addEventListener('click', function () {
+    if (!validatePincode()) {
+      pincodeField.focus();
+      return;
+    }
+    const payload = {
+      action: 'save',
+      data: {
+        receiver_name: nameField.value.trim(),
+        pincode: pincodeField.value.trim(),
+        article_number: articleField.value.trim().toUpperCase()
+      }
+    };
+    statusEl.textContent = 'Saving...';
+    callApi(payload, function (res) {
+      card.style.display = 'none';
+      if (!res.ok) {
+        statusEl.textContent = 'Save failed: ' + res.error;
+        return;
+      }
+      count++;
+      document.getElementById('counter').textContent = 'Saved this session: ' + count;
+      statusEl.textContent = 'Saved - remove envelope and place the next one';
+    });
+  });
+
+  function callApi(payload, callback) {
+    if (API_URL.indexOf('PASTE_YOUR') === 0) {
+      statusEl.textContent = 'Set API_URL at the top of the script to your Apps Script Web App URL';
+      processing = false;
+      return;
+    }
+    fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' }, // avoids a CORS preflight
+      body: JSON.stringify(payload)
+    })
+      .then(r => r.json())
+      .then(callback)
+      .catch(function () {
+        processing = false;
+        statusEl.textContent = 'Network error - check connection';
+      });
+  }
+</script>
+</body>
+</html>
